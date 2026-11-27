@@ -1,0 +1,22 @@
+CREATE DATABASE IF NOT EXISTS student_placement_system
+CHARACTER SET utf8mb4
+COLLATE utf8mb4_unicode_ci;
+
+USE student_placement_system;
+
+CREATE TABLE IF NOT EXISTS colleges (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(200) NOT NULL,
+    code VARCHAR(50) NOT NULL UNIQUE,
+    email VARCHAR(150) NOT NULL UNIQUE,
+    phone VARCHAR(30) DEFAULT NULL,
+    website VARCHAR(255) DEFAULT NULL,
+    address TEXT DEFAULT NULL,
+    city VARCHAR(100) DEFAULT NULL,
+    state VARCHAR(100) DEFAULT NULL,
+    country VARCHAR(100) DEFAULT 'Nepal',
+    status ENUM('Active', 'Pending', 'Inactive') DEFAULT 'Active',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB;

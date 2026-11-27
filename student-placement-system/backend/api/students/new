@@ -1,0 +1,3051 @@
+ok do
+
+Worked for 9s
+Great. We'll upgrade CampusConnect's CV Compatibility into a proper three-factor job-matching system.
+
+We'll implement it step by step, keeping your existing React + Vite frontend and PHP + MySQL backend.
+
+Final matching rules:
+
+Factor
+
+Weight
+
+Required skills
+
+50%
+
+Qualification
+
+25%
+
+Experience
+
+25%
+
+Total
+
+100%
+
+We'll also make sure:
+
+Jobs without an experience requirement don't penalize students.
+
+Missing CV information displays as "Could not verify".
+
+Students can see matched and missing skills.
+
+Qualification and experience results explain why they matched or didn't.
+
+The backend calculates the score, not just React.
+
+Step 1 — Update the jobs database
+Your jobs table already has qualification and required_skills, but it doesn't yet have experience requirement columns.
+
+Open phpMyAdmin → student_placement_system → SQL and execute:
+
+ALTER TABLE jobs
+ADD COLUMN experience_type ENUM(
+    'none',
+    'fresher',
+    'range',
+    'minimum'
+) NOT NULL DEFAULT 'none',
+
+ADD COLUMN min_experience DECIMAL(4,1) NULL,
+
+ADD COLUMN max_experience DECIMAL(4,1) NULL;
+
+This supports all four experience options:
+
+none — Any experience level
+
+fresher — 0 years
+
+range — e.g. 1–3 years
+
+minimum — e.g. 2+ years
+
+Next step
+After executing the SQL, tell me done.
+
+Then we'll update backend/api/jobs/create.php to save these experience requirements when companies create vacancies. We'll continue with the compatibility API and finally the React student page.
+
+We'll preserve your existing CV upload and PDF text extraction functionality.
+
+done
+Perfect! Now let's update the backend job creation API.
+
+Step 2 — Update create.php
+Open:
+
+/opt/lampp/htdocs/student-placement-system/backend/api/jobs/create.php
+Please paste your complete existing create.php code here.
+
+I'll update it to:
+
+Accept experience_type.
+
+Save min_experience and max_experience.
+
+Validate the experience values.
+
+Preserve all existing job creation functionality.
+
+We'll update the frontend form afterward, then implement the full CV compatibility calculation.
+<?php
+
+require_once __DIR__ . "/../../helpers/api.php";
+require_once __DIR__ . "/../../helpers/session.php";
+
+if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+    response(false, "Method not allowed.", null, 405);
+}
+
+if (
+    !isset($_SESSION["user_id"]) ||
+    ($_SESSION["role"] ?? "") !== "company_recruiter" ||
+    empty($_SESSION["company_id"])
+) {
+    response(false, "Unauthorized. Company Recruiter access required.", null, 401);
+}
+
+$input = getJsonInput();
+
+$title = trim($input["title"] ?? "");
+$description = trim($input["description"] ?? "");
+$employmentType = $input["employment_type"] ?? "Full-time";
+$workMode = $input["work_mode"] ?? "On-site";
+$location = trim($input["location"] ?? "");
+$qualification = trim($input["qualification"] ?? "");
+$requiredSkills = trim($input["required_skills"] ?? "");
+$deadline = trim($input["application_deadline"] ?? "");
+
+$salaryMin = $input["salary_min"] ?? null;
+$salaryMax = $input["salary_max"] ?? null;
+$salaryCurrency = strtoupper(trim($input["salary_currency"] ?? "NPR"));
+$vacancies = filter_var($input["vacancies"] ?? 1, FILTER_VALIDATE_INT);
+
+// Experience requirements
+$experienceMin = $input["experience_min_years"] ?? null;
+$experienceMax = $input["experience_max_years"] ?? null;
+
+$experienceMin = ($experienceMin === "" || $experienceMin === null)
+    ? null
+    : $experienceMin;
+
+$experienceMax = ($experienceMax === "" || $experienceMax === null)
+    ? null
+    : $experienceMax;
+
+$allowedEmploymentTypes = [
+    "Full-time",
+    "Part-time",
+    "Internship",
+    "Contract"
+];
+
+$allowedWorkModes = [
+    "On-site",
+    "Remote",
+    "Hybrid"
+];
+
+if ($title === "" || strlen($title) > 180) {
+    response(false, "Please enter a valid job title.", null, 422);
+}
+
+if ($description === "") {
+    response(false, "Job description is required.", null, 422);
+}
+
+if (!in_array($employmentType, $allowedEmploymentTypes, true)) {
+    response(false, "Invalid employment type.", null, 422);
+}
+
+if (!in_array($workMode, $allowedWorkModes, true)) {
+    response(false, "Invalid work mode.", null, 422);
+}
+
+if ($vacancies === false || $vacancies < 1) {
+    response(false, "Vacancies must be at least 1.", null, 422);
+}
+
+$dateObject = DateTime::createFromFormat("!Y-m-d", $deadline);
+
+if (
+    $deadline === "" ||
+    !$dateObject ||
+    $dateObject->format("Y-m-d") !== $deadline
+) {
+    response(false, "Please provide a valid application deadline.", null, 422);
+}
+
+if ($deadline < date("Y-m-d")) {
+    response(false, "Application deadline cannot be in the past.", null, 422);
+}
+
+// Validate salary
+foreach (["salary_min" => $salaryMin, "salary_max" => $salaryMax] as $field => $value) {
+    if ($value !== null && (!is_numeric($value) || (float) $value < 0)) {
+        response(false, "Invalid " . str_replace("_", " ", $field) . ".", null, 422);
+    }
+}
+
+if (
+    $salaryMin !== null &&
+    $salaryMax !== null &&
+    (float) $salaryMax < (float) $salaryMin
+) {
+    response(false, "Maximum salary cannot be less than minimum salary.", null, 422);
+}
+
+if (!preg_match('/^[A-Z]{3,10}$/', $salaryCurrency)) {
+    response(false, "Invalid salary currency.", null, 422);
+}
+
+// Validate experience
+foreach (
+    [
+        "minimum experience" => $experienceMin,
+        "maximum experience" => $experienceMax
+    ] as $field => $value
+) {
+    if (
+        $value !== null &&
+        (
+            !is_numeric($value) ||
+            (float) $value < 0 ||
+            (float) $value > 999.9 ||
+            !preg_match('/^\d{1,3}(\.\d)?$/', (string) $value)
+        )
+    ) {
+        response(false, "Invalid " . $field . ". Use a number with up to one decimal place.", null, 422);
+    }
+}
+
+// Maximum experience cannot be entered without a minimum.
+if ($experienceMin === null && $experienceMax !== null) {
+    response(false, "Please enter minimum experience before maximum experience.", null, 422);
+}
+
+// Maximum cannot be lower than minimum.
+if (
+    $experienceMin !== null &&
+    $experienceMax !== null &&
+    (float) $experienceMax < (float) $experienceMin
+) {
+    response(false, "Maximum experience cannot be less than minimum experience.", null, 422);
+}
+
+try {
+    $db = getDatabase();
+
+    $userId = (int) $_SESSION["user_id"];
+    $companyId = (int) $_SESSION["company_id"];
+
+    // Verify recruiter and company are active.
+    $check = $db->prepare("
+        SELECT
+            u.id,
+            u.company_id,
+            c.name AS company_name
+        FROM users u
+        INNER JOIN companies c ON c.id = u.company_id
+        WHERE u.id = ?
+          AND u.role = 'company_recruiter'
+          AND u.status = 'Active'
+          AND c.id = ?
+          AND c.status = 'Active'
+        LIMIT 1
+    ");
+
+    $check->execute([$userId, $companyId]);
+    $recruiter = $check->fetch();
+
+    if (!$recruiter) {
+        response(false, "Your recruiter account or company is inactive.", null, 403);
+    }
+
+    // Automatically publish the job.
+    $stmt = $db->prepare("
+        INSERT INTO jobs (
+            company_id,
+            created_by,
+            title,
+            description,
+            employment_type,
+            work_mode,
+            location,
+            salary_min,
+            salary_max,
+            salary_currency,
+            qualification,
+            required_skills,
+            experience_min_years,
+            experience_max_years,
+            vacancies,
+            application_deadline,
+            status,
+            published_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            'Published',
+            CURRENT_TIMESTAMP
+        )
+    ");
+
+    $stmt->execute([
+        $companyId,
+        $userId,
+        $title,
+        $description,
+        $employmentType,
+        $workMode,
+        $location !== "" ? $location : null,
+        $salaryMin !== null ? $salaryMin : null,
+        $salaryMax !== null ? $salaryMax : null,
+        $salaryCurrency,
+        $qualification !== "" ? $qualification : null,
+        $requiredSkills !== "" ? $requiredSkills : null,
+        $experienceMin,
+        $experienceMax,
+        $vacancies,
+        $deadline
+    ]);
+
+    response(true, "Job published successfully.", [
+        "id" => (int) $db->lastInsertId(),
+        "company_id" => $companyId,
+        "company_name" => $recruiter["company_name"],
+        "created_by" => $userId,
+        "title" => $title,
+        "experience_min_years" => $experienceMin,
+        "experience_max_years" => $experienceMax,
+        "status" => "Published",
+        "published_at" => date("Y-m-d H:i:s")
+    ], 201);
+
+} catch (PDOException $e) {
+    response(false, "Unable to publish job. Please try again.", null, 500);
+}
+Your existing create.php is already well structured. We'll preserve its authentication, salary validation, recruiter verification, and publishing logic.
+
+One important detail: your current database already uses experience_min_years and experience_max_years. We'll keep those columns and add the new experience_type field rather than replacing existing fields.
+Updated backend/api/jobs/create.php
+Replace the complete file with this:
+<?php
+
+require_once __DIR__ . "/../../helpers/api.php";
+require_once __DIR__ . "/../../helpers/session.php";
+
+if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+    response(false, "Method not allowed.", null, 405);
+}
+
+if (
+    !isset($_SESSION["user_id"]) ||
+    ($_SESSION["role"] ?? "") !== "company_recruiter" ||
+    empty($_SESSION["company_id"])
+) {
+    response(false, "Unauthorized. Company Recruiter access required.", null, 401);
+}
+
+$input = getJsonInput();
+
+$title = trim($input["title"] ?? "");
+$description = trim($input["description"] ?? "");
+$employmentType = $input["employment_type"] ?? "Full-time";
+$workMode = $input["work_mode"] ?? "On-site";
+$location = trim($input["location"] ?? "");
+$qualification = trim($input["qualification"] ?? "");
+$requiredSkills = trim($input["required_skills"] ?? "");
+$deadline = trim($input["application_deadline"] ?? "");
+
+$salaryMin = $input["salary_min"] ?? null;
+$salaryMax = $input["salary_max"] ?? null;
+$salaryCurrency = strtoupper(trim($input["salary_currency"] ?? "NPR"));
+$vacancies = filter_var($input["vacancies"] ?? 1, FILTER_VALIDATE_INT);
+
+// Experience requirements
+$experienceType = $input["experience_type"] ?? "none";
+
+$experienceMin = $input["experience_min_years"] ?? null;
+$experienceMax = $input["experience_max_years"] ?? null;
+
+$experienceMin = ($experienceMin === "" || $experienceMin === null)
+    ? null
+    : $experienceMin;
+
+$experienceMax = ($experienceMax === "" || $experienceMax === null)
+    ? null
+    : $experienceMax;
+
+$allowedExperienceTypes = [
+    "none",
+    "fresher",
+    "range",
+    "minimum"
+];
+
+$allowedEmploymentTypes = [
+    "Full-time",
+    "Part-time",
+    "Internship",
+    "Contract"
+];
+
+$allowedWorkModes = [
+    "On-site",
+    "Remote",
+    "Hybrid"
+];
+
+// Validate job details
+if ($title === "" || strlen($title) > 180) {
+    response(false, "Please enter a valid job title.", null, 422);
+}
+
+if ($description === "") {
+    response(false, "Job description is required.", null, 422);
+}
+
+if (!in_array($employmentType, $allowedEmploymentTypes, true)) {
+    response(false, "Invalid employment type.", null, 422);
+}
+
+if (!in_array($workMode, $allowedWorkModes, true)) {
+    response(false, "Invalid work mode.", null, 422);
+}
+
+if ($vacancies === false || $vacancies < 1) {
+    response(false, "Vacancies must be at least 1.", null, 422);
+}
+
+$dateObject = DateTime::createFromFormat("!Y-m-d", $deadline);
+
+if (
+    $deadline === "" ||
+    !$dateObject ||
+    $dateObject->format("Y-m-d") !== $deadline
+) {
+    response(false, "Please provide a valid application deadline.", null, 422);
+}
+
+if ($deadline < date("Y-m-d")) {
+    response(false, "Application deadline cannot be in the past.", null, 422);
+}
+
+// Validate experience type
+if (!in_array($experienceType, $allowedExperienceTypes, true)) {
+    response(false, "Invalid experience requirement type.", null, 422);
+}
+
+// Validate salary
+foreach (
+    ["salary_min" => $salaryMin, "salary_max" => $salaryMax] as $field => $value
+) {
+    if ($value !== null && (!is_numeric($value) || (float) $value < 0)) {
+        response(false, "Invalid " . str_replace("_", " ", $field) . ".", null, 422);
+    }
+}
+
+if (
+    $salaryMin !== null &&
+    $salaryMax !== null &&
+    (float) $salaryMax < (float) $salaryMin
+) {
+    response(false, "Maximum salary cannot be less than minimum salary.", null, 422);
+}
+
+if (!preg_match('/^[A-Z]{3,10}$/', $salaryCurrency)) {
+    response(false, "Invalid salary currency.", null, 422);
+}
+
+// Validate experience numbers
+foreach (
+    [
+        "minimum experience" => $experienceMin,
+        "maximum experience" => $experienceMax
+    ] as $field => $value
+) {
+    if (
+        $value !== null &&
+        (
+            !is_numeric($value) ||
+            (float) $value < 0 ||
+            (float) $value > 999.9 ||
+            !preg_match('/^\d{1,3}(\.\d)?$/', (string) $value)
+        )
+    ) {
+        response(false, "Invalid " . $field . ".", null, 422);
+    }
+}
+
+// Experience type validation
+switch ($experienceType) {
+
+    case "none":
+    case "fresher":
+        $experienceMin = null;
+        $experienceMax = null;
+        break;
+
+    case "range":
+
+        if ($experienceMin === null || $experienceMax === null) {
+            response(false, "Please provide both minimum and maximum experience.", null, 422);
+        }
+
+        if ((float) $experienceMax < (float) $experienceMin) {
+            response(false, "Maximum experience cannot be less than minimum experience.", null, 422);
+        }
+
+        break;
+
+    case "minimum":
+
+        if ($experienceMin === null) {
+            response(false, "Please provide minimum required experience.", null, 422);
+        }
+
+        $experienceMax = null;
+        break;
+}
+
+try {
+
+    $db = getDatabase();
+
+    $userId = (int) $_SESSION["user_id"];
+    $companyId = (int) $_SESSION["company_id"];
+
+    // Verify recruiter and company are active.
+    $check = $db->prepare("
+        SELECT
+            u.id,
+            u.company_id,
+            c.name AS company_name
+        FROM users u
+        INNER JOIN companies c ON c.id = u.company_id
+        WHERE u.id = ?
+          AND u.role = 'company_recruiter'
+          AND u.status = 'Active'
+          AND c.id = ?
+          AND c.status = 'Active'
+        LIMIT 1
+    ");
+
+    $check->execute([$userId, $companyId]);
+    $recruiter = $check->fetch();
+
+    if (!$recruiter) {
+        response(false, "Your recruiter account or company is inactive.", null, 403);
+    }
+
+    // Publish job
+    $stmt = $db->prepare("
+        INSERT INTO jobs (
+            company_id,
+            created_by,
+            title,
+            description,
+            employment_type,
+            work_mode,
+            location,
+            salary_min,
+            salary_max,
+            salary_currency,
+            qualification,
+            required_skills,
+            experience_type,
+            experience_min_years,
+            experience_max_years,
+            vacancies,
+            application_deadline,
+            status,
+            published_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            'Published',
+            CURRENT_TIMESTAMP
+        )
+    ");
+
+    $stmt->execute([
+        $companyId,
+        $userId,
+        $title,
+        $description,
+        $employmentType,
+        $workMode,
+        $location !== "" ? $location : null,
+        $salaryMin !== null ? $salaryMin : null,
+        $salaryMax !== null ? $salaryMax : null,
+        $salaryCurrency,
+        $qualification !== "" ? $qualification : null,
+        $requiredSkills !== "" ? $requiredSkills : null,
+        $experienceType,
+        $experienceMin,
+        $experienceMax,
+        $vacancies,
+        $deadline
+    ]);
+
+    response(true, "Job published successfully.", [
+        "id" => (int) $db->lastInsertId(),
+        "company_id" => $companyId,
+        "company_name" => $recruiter["company_name"],
+        "created_by" => $userId,
+        "title" => $title,
+        "experience_type" => $experienceType,
+        "experience_min_years" => $experienceMin,
+        "experience_max_years" => $experienceMax,
+        "status" => "Published",
+        "published_at" => date("Y-m-d H:i:s")
+    ], 201);
+
+} catch (PDOException $e) {
+
+    error_log("Job creation error: " . $e->getMessage());
+
+    response(false, "Unable to publish job. Please try again.", null, 500);
+}
+
+<?php
+
+require_once __DIR__ . "/../../helpers/api.php";
+require_once __DIR__ . "/../../helpers/session.php";
+
+if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+    response(false, "Method not allowed.", null, 405);
+}
+
+if (
+    !isset($_SESSION["user_id"]) ||
+    ($_SESSION["role"] ?? "") !== "company_recruiter" ||
+    empty($_SESSION["company_id"])
+) {
+    response(false, "Unauthorized. Company Recruiter access required.", null, 401);
+}
+
+$input = getJsonInput();
+
+$title = trim($input["title"] ?? "");
+$description = trim($input["description"] ?? "");
+$employmentType = $input["employment_type"] ?? "Full-time";
+$workMode = $input["work_mode"] ?? "On-site";
+$location = trim($input["location"] ?? "");
+$qualification = trim($input["qualification"] ?? "");
+$requiredSkills = trim($input["required_skills"] ?? "");
+$deadline = trim($input["application_deadline"] ?? "");
+
+$salaryMin = $input["salary_min"] ?? null;
+$salaryMax = $input["salary_max"] ?? null;
+$salaryCurrency = strtoupper(trim($input["salary_currency"] ?? "NPR"));
+$vacancies = filter_var($input["vacancies"] ?? 1, FILTER_VALIDATE_INT);
+
+// Experience requirements
+$experienceType = $input["experience_type"] ?? "none";
+
+$experienceMin = $input["experience_min_years"] ?? null;
+$experienceMax = $input["experience_max_years"] ?? null;
+
+$experienceMin = ($experienceMin === "" || $experienceMin === null)
+    ? null
+    : $experienceMin;
+
+$experienceMax = ($experienceMax === "" || $experienceMax === null)
+    ? null
+    : $experienceMax;
+
+$allowedExperienceTypes = [
+    "none",
+    "fresher",
+    "range",
+    "minimum"
+];
+
+$allowedEmploymentTypes = [
+    "Full-time",
+    "Part-time",
+    "Internship",
+    "Contract"
+];
+
+$allowedWorkModes = [
+    "On-site",
+    "Remote",
+    "Hybrid"
+];
+
+// Validate job details
+if ($title === "" || strlen($title) > 180) {
+    response(false, "Please enter a valid job title.", null, 422);
+}
+
+if ($description === "") {
+    response(false, "Job description is required.", null, 422);
+}
+
+if (!in_array($employmentType, $allowedEmploymentTypes, true)) {
+    response(false, "Invalid employment type.", null, 422);
+}
+
+if (!in_array($workMode, $allowedWorkModes, true)) {
+    response(false, "Invalid work mode.", null, 422);
+}
+
+if ($vacancies === false || $vacancies < 1) {
+    response(false, "Vacancies must be at least 1.", null, 422);
+}
+
+$dateObject = DateTime::createFromFormat("!Y-m-d", $deadline);
+
+if (
+    $deadline === "" ||
+    !$dateObject ||
+    $dateObject->format("Y-m-d") !== $deadline
+) {
+    response(false, "Please provide a valid application deadline.", null, 422);
+}
+
+if ($deadline < date("Y-m-d")) {
+    response(false, "Application deadline cannot be in the past.", null, 422);
+}
+
+// Validate experience type
+if (!in_array($experienceType, $allowedExperienceTypes, true)) {
+    response(false, "Invalid experience requirement type.", null, 422);
+}
+
+// Validate salary
+foreach (
+    ["salary_min" => $salaryMin, "salary_max" => $salaryMax] as $field => $value
+) {
+    if ($value !== null && (!is_numeric($value) || (float) $value < 0)) {
+        response(false, "Invalid " . str_replace("_", " ", $field) . ".", null, 422);
+    }
+}
+
+if (
+    $salaryMin !== null &&
+    $salaryMax !== null &&
+    (float) $salaryMax < (float) $salaryMin
+) {
+    response(false, "Maximum salary cannot be less than minimum salary.", null, 422);
+}
+
+if (!preg_match('/^[A-Z]{3,10}$/', $salaryCurrency)) {
+    response(false, "Invalid salary currency.", null, 422);
+}
+
+// Validate experience numbers
+foreach (
+    [
+        "minimum experience" => $experienceMin,
+        "maximum experience" => $experienceMax
+    ] as $field => $value
+) {
+    if (
+        $value !== null &&
+        (
+            !is_numeric($value) ||
+            (float) $value < 0 ||
+            (float) $value > 999.9 ||
+            !preg_match('/^\d{1,3}(\.\d)?$/', (string) $value)
+        )
+    ) {
+        response(false, "Invalid " . $field . ".", null, 422);
+    }
+}
+
+// Experience type validation
+switch ($experienceType) {
+
+    case "none":
+    case "fresher":
+        $experienceMin = null;
+        $experienceMax = null;
+        break;
+
+    case "range":
+
+        if ($experienceMin === null || $experienceMax === null) {
+            response(false, "Please provide both minimum and maximum experience.", null, 422);
+        }
+
+        if ((float) $experienceMax < (float) $experienceMin) {
+            response(false, "Maximum experience cannot be less than minimum experience.", null, 422);
+        }
+
+        break;
+
+    case "minimum":
+
+        if ($experienceMin === null) {
+            response(false, "Please provide minimum required experience.", null, 422);
+        }
+
+        $experienceMax = null;
+        break;
+}
+
+try {
+
+    $db = getDatabase();
+
+    $userId = (int) $_SESSION["user_id"];
+    $companyId = (int) $_SESSION["company_id"];
+
+    // Verify recruiter and company are active.
+    $check = $db->prepare("
+        SELECT
+            u.id,
+            u.company_id,
+            c.name AS company_name
+        FROM users u
+        INNER JOIN companies c ON c.id = u.company_id
+        WHERE u.id = ?
+          AND u.role = 'company_recruiter'
+          AND u.status = 'Active'
+          AND c.id = ?
+          AND c.status = 'Active'
+        LIMIT 1
+    ");
+
+    $check->execute([$userId, $companyId]);
+    $recruiter = $check->fetch();
+
+    if (!$recruiter) {
+        response(false, "Your recruiter account or company is inactive.", null, 403);
+    }
+
+    // Publish job
+    $stmt = $db->prepare("
+        INSERT INTO jobs (
+            company_id,
+            created_by,
+            title,
+            description,
+            employment_type,
+            work_mode,
+            location,
+            salary_min,
+            salary_max,
+            salary_currency,
+            qualification,
+            required_skills,
+            experience_type,
+            experience_min_years,
+            experience_max_years,
+            vacancies,
+            application_deadline,
+            status,
+            published_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            'Published',
+            CURRENT_TIMESTAMP
+        )
+    ");
+
+    $stmt->execute([
+        $companyId,
+        $userId,
+        $title,
+        $description,
+        $employmentType,
+        $workMode,
+        $location !== "" ? $location : null,
+        $salaryMin !== null ? $salaryMin : null,
+        $salaryMax !== null ? $salaryMax : null,
+        $salaryCurrency,
+        $qualification !== "" ? $qualification : null,
+        $requiredSkills !== "" ? $requiredSkills : null,
+        $experienceType,
+        $experienceMin,
+        $experienceMax,
+        $vacancies,
+        $deadline
+    ]);
+
+    response(true, "Job published successfully.", [
+        "id" => (int) $db->lastInsertId(),
+        "company_id" => $companyId,
+        "company_name" => $recruiter["company_name"],
+        "created_by" => $userId,
+        "title" => $title,
+        "experience_type" => $experienceType,
+        "experience_min_years" => $experienceMin,
+        "experience_max_years" => $experienceMax,
+        "status" => "Published",
+        "published_at" => date("Y-m-d H:i:s")
+    ], 201);
+
+} catch (PDOException $e) {
+
+    error_log("Job creation error: " . $e->getMessage());
+
+    response(false, "Unable to publish job. Please try again.", null, 500);
+}
+upodate code
+Replace your entire src/pages/company/jobs/AddJob.jsx with this updated code.
+
+I've preserved your existing UI and functionality, and integrated experience_type into the API payload.
+
+
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  ArrowLeft,
+  BriefcaseBusiness,
+  Loader2,
+  Send,
+  GraduationCap,
+} from "lucide-react";
+import { createJob } from "../../../services/jobService";
+
+const initialForm = {
+  title: "",
+  description: "",
+  employment_type: "Full-time",
+  work_mode: "On-site",
+  location: "",
+  salary_min: "",
+  salary_max: "",
+  salary_currency: "NPR",
+  qualification: "",
+  required_skills: "",
+  experience_min_years: "",
+  experience_max_years: "",
+  vacancies: 1,
+  application_deadline: "",
+};
+
+function AddJob() {
+  const navigate = useNavigate();
+
+  const [form, setForm] = useState(initialForm);
+  const [experienceType, setExperienceType] = useState("none");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+
+    setForm((prev) => ({
+      ...prev,
+      [name]: value,
+    }));
+  };
+
+  const handleExperienceTypeChange = (value) => {
+    setExperienceType(value);
+
+    setForm((prev) => ({
+      ...prev,
+      experience_min_years:
+        value === "none" ? "" : value === "fresher" ? "0" : "",
+      experience_max_years:
+        value === "none" || value === "minimum"
+          ? ""
+          : value === "fresher"
+            ? "0"
+            : "",
+    }));
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+
+    setError("");
+    setSuccess("");
+
+    if (
+      form.salary_min !== "" &&
+      form.salary_max !== "" &&
+      Number(form.salary_max) < Number(form.salary_min)
+    ) {
+      setError("Maximum salary cannot be less than minimum salary.");
+      return;
+    }
+
+    if (
+      (experienceType === "range" ||
+        experienceType === "minimum") &&
+      form.experience_min_years === ""
+    ) {
+      setError("Please enter minimum experience.");
+      return;
+    }
+
+    if (
+      experienceType === "range" &&
+      form.experience_max_years === ""
+    ) {
+      setError("Please enter maximum experience.");
+      return;
+    }
+
+    if (
+      experienceType === "range" &&
+      Number(form.experience_max_years) <
+        Number(form.experience_min_years)
+    ) {
+      setError("Maximum experience cannot be less than minimum experience.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const payload = {
+        ...form,
+
+        // Experience requirement
+        experience_type: experienceType,
+
+        salary_min:
+          form.salary_min === ""
+            ? null
+            : Number(form.salary_min),
+
+        salary_max:
+          form.salary_max === ""
+            ? null
+            : Number(form.salary_max),
+
+        experience_min_years:
+          form.experience_min_years === ""
+            ? null
+            : Number(form.experience_min_years),
+
+        experience_max_years:
+          form.experience_max_years === ""
+            ? null
+            : Number(form.experience_max_years),
+
+        vacancies: Number(form.vacancies),
+      };
+
+      const result = await createJob(payload);
+
+      if (!result.success) {
+        throw new Error(result.message || "Unable to publish job.");
+      }
+
+      setSuccess("Job published successfully!");
+
+      setTimeout(() => {
+        navigate("/company");
+      }, 1200);
+
+    } catch (err) {
+      setError(
+        err.response?.data?.message ||
+          err.message ||
+          "Something went wrong. Please try again."
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const inputClass =
+    "w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-800 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100";
+
+  const labelClass =
+    "mb-2 block text-sm font-medium text-gray-700";
+
+  const experienceOptions = [
+    {
+      value: "none",
+      label: "No requirement",
+      detail: "Any experience level",
+    },
+    {
+      value: "fresher",
+      label: "Fresher",
+      detail: "0 years of experience",
+    },
+    {
+      value: "range",
+      label: "Experience range",
+      detail: "Example: 1–3 years",
+    },
+    {
+      value: "minimum",
+      label: "Minimum experience",
+      detail: "Example: 2+ years",
+    },
+  ];
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+
+      {/* Page Header */}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => navigate("/company")}
+          className="rounded-xl border border-gray-200 p-2 text-gray-600 hover:bg-gray-100"
+        >
+          <ArrowLeft size={20} />
+        </button>
+
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">
+            Post a New Job
+          </h1>
+          <p className="mt-1 text-sm text-gray-500">
+            Create a job opportunity for students.
+          </p>
+        </div>
+      </div>
+
+      <form
+        onSubmit={handleSubmit}
+        className="space-y-6 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8"
+      >
+
+        {/* Form Header */}
+        <div className="flex items-center gap-3 border-b border-gray-100 pb-5">
+          <div className="rounded-xl bg-blue-50 p-3 text-blue-600">
+            <BriefcaseBusiness size={24} />
+          </div>
+
+          <div>
+            <h2 className="font-semibold text-gray-900">
+              Job Information
+            </h2>
+            <p className="text-sm text-gray-500">
+              Enter the details of your vacancy.
+            </p>
+          </div>
+        </div>
+
+        {/* Messages */}
+        {error && (
+          <div className="rounded-xl bg-red-50 p-4 text-sm text-red-700">
+            {error}
+          </div>
+        )}
+
+        {success && (
+          <div className="rounded-xl bg-green-50 p-4 text-sm text-green-700">
+            {success}
+          </div>
+        )}
+
+        {/* Job Title */}
+        <div>
+          <label className={labelClass}>Job Title *</label>
+          <input
+            name="title"
+            value={form.title}
+            onChange={handleChange}
+            className={inputClass}
+            placeholder="e.g. React Developer"
+            maxLength={180}
+            required
+          />
+        </div>
+
+        {/* Job Description */}
+        <div>
+          <label className={labelClass}>Job Description *</label>
+          <textarea
+            name="description"
+            value={form.description}
+            onChange={handleChange}
+            className={inputClass}
+            rows={6}
+            placeholder="Describe the role, responsibilities and expectations..."
+            required
+          />
+        </div>
+
+        {/* Employment Details */}
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label className={labelClass}>Employment Type *</label>
+            <select
+              name="employment_type"
+              value={form.employment_type}
+              onChange={handleChange}
+              className={inputClass}
+            >
+              <option>Full-time</option>
+              <option>Part-time</option>
+              <option>Internship</option>
+              <option>Contract</option>
+            </select>
+          </div>
+
+          <div>
+            <label className={labelClass}>Work Mode *</label>
+            <select
+              name="work_mode"
+              value={form.work_mode}
+              onChange={handleChange}
+              className={inputClass}
+            >
+              <option>On-site</option>
+              <option>Remote</option>
+              <option>Hybrid</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Location */}
+        <div>
+          <label className={labelClass}>Job Location</label>
+          <input
+            name="location"
+            value={form.location}
+            onChange={handleChange}
+            className={inputClass}
+            placeholder="e.g. Kathmandu, Nepal"
+          />
+        </div>
+
+        {/* Salary Details */}
+        <div>
+          <h3 className="mb-4 font-semibold text-gray-900">
+            Salary Details
+          </h3>
+
+          <div className="grid gap-5 sm:grid-cols-3">
+            <div>
+              <label className={labelClass}>Minimum Salary</label>
+              <input
+                type="number"
+                name="salary_min"
+                value={form.salary_min}
+                onChange={handleChange}
+                className={inputClass}
+                min="0"
+                step="0.01"
+                placeholder="30000"
+              />
+            </div>
+
+            <div>
+              <label className={labelClass}>Maximum Salary</label>
+              <input
+                type="number"
+                name="salary_max"
+                value={form.salary_max}
+                onChange={handleChange}
+                className={inputClass}
+                min="0"
+                step="0.01"
+                placeholder="50000"
+              />
+            </div>
+
+            <div>
+              <label className={labelClass}>Currency</label>
+              <select
+                name="salary_currency"
+                value={form.salary_currency}
+                onChange={handleChange}
+                className={inputClass}
+              >
+                <option value="NPR">NPR</option>
+                <option value="INR">INR</option>
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Qualification */}
+        <div>
+          <label className={labelClass}>
+            Required Qualification
+          </label>
+          <textarea
+            name="qualification"
+            value={form.qualification}
+            onChange={handleChange}
+            className={inputClass}
+            rows={3}
+            placeholder="e.g. BCA, BIT, or equivalent qualification"
+          />
+        </div>
+
+        {/* Skills */}
+        <div>
+          <label className={labelClass}>Required Skills</label>
+          <textarea
+            name="required_skills"
+            value={form.required_skills}
+            onChange={handleChange}
+            className={inputClass}
+            rows={3}
+            placeholder="e.g. React, JavaScript, PHP, MySQL"
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            Separate each skill using a comma.
+          </p>
+        </div>
+
+        {/* Experience Requirements */}
+        <div className="rounded-2xl border border-gray-200 p-5">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="rounded-xl bg-purple-50 p-3 text-purple-600">
+              <GraduationCap size={22} />
+            </div>
+
+            <div>
+              <h3 className="font-semibold text-gray-900">
+                Experience Requirements
+              </h3>
+              <p className="text-sm text-gray-500">
+                Choose the experience required for this position.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {experienceOptions.map((option) => (
+              <label
+                key={option.value}
+                className={`cursor-pointer rounded-xl border p-4 transition ${
+                  experienceType === option.value
+                    ? "border-blue-500 bg-blue-50"
+                    : "border-gray-200 hover:border-gray-300"
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <input
+                    type="radio"
+                    name="experience_type"
+                    value={option.value}
+                    checked={experienceType === option.value}
+                    onChange={() =>
+                      handleExperienceTypeChange(option.value)
+                    }
+                    className="mt-1 accent-blue-600"
+                  />
+
+                  <div>
+                    <p className="text-sm font-semibold text-gray-800">
+                      {option.label}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {option.detail}
+                    </p>
+                  </div>
+                </div>
+              </label>
+            ))}
+          </div>
+
+          {/* Experience Inputs */}
+          {(experienceType === "range" ||
+            experienceType === "minimum") && (
+            <div className="mt-5 grid gap-5 sm:grid-cols-2">
+              <div>
+                <label className={labelClass}>
+                  Minimum Experience (Years) *
+                </label>
+                <input
+                  type="number"
+                  name="experience_min_years"
+                  value={form.experience_min_years}
+                  onChange={handleChange}
+                  className={inputClass}
+                  min="0"
+                  max="999.9"
+                  step="0.1"
+                  placeholder="e.g. 1"
+                  required
+                />
+              </div>
+
+              {experienceType === "range" && (
+                <div>
+                  <label className={labelClass}>
+                    Maximum Experience (Years) *
+                  </label>
+                  <input
+                    type="number"
+                    name="experience_max_years"
+                    value={form.experience_max_years}
+                    onChange={handleChange}
+                    className={inputClass}
+                    min={form.experience_min_years || "0"}
+                    max="999.9"
+                    step="0.1"
+                    placeholder="e.g. 3"
+                    required
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <p className="mt-4 text-xs text-gray-500">
+            Experience is an optional job requirement. You can change
+            it according to your company's needs.
+          </p>
+        </div>
+
+        {/* Vacancies and Deadline */}
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label className={labelClass}>
+              Number of Vacancies *
+            </label>
+            <input
+              type="number"
+              name="vacancies"
+              value={form.vacancies}
+              onChange={handleChange}
+              className={inputClass}
+              min="1"
+              required
+            />
+          </div>
+
+          <div>
+            <label className={labelClass}>
+              Application Deadline *
+            </label>
+            <input
+              type="date"
+              name="application_deadline"
+              value={form.application_deadline}
+              onChange={handleChange}
+              min={new Date().toLocaleDateString("en-CA")}
+              className={inputClass}
+              required
+            />
+          </div>
+        </div>
+
+        {/* Publishing Notice */}
+        <div className="rounded-xl bg-blue-50 p-4 text-sm text-blue-800">
+          <strong>Automatic Publishing:</strong> Once you submit this
+          form, your job will be published automatically. No college
+          approval is required.
+        </div>
+
+        {/* Actions */}
+        <div className="flex flex-col-reverse gap-3 border-t border-gray-100 pt-5 sm:flex-row sm:justify-end">
+          <button
+            type="button"
+            onClick={() => navigate("/company")}
+            className="rounded-xl border border-gray-200 px-6 py-3 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            Cancel
+          </button>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {loading ? (
+              <>
+                <Loader2 size={18} className="animate-spin" />
+                Publishing...
+              </>
+            ) : (
+              <>
+                <Send size={18} />
+                Publish Job
+              </>
+            )}
+          </button>
+        </div>
+
+      </form>
+    </div>
+  );
+}
+
+export default AddJob;
+
+Now test
+Save the file.
+
+Log in as Company Recruiter.
+
+Create a Junior Web Developer vacancy.
+
+Select Experience range: 1–3 years.
+
+Publish the job.
+
+Then check the database to confirm experience_type, experience_min_years, and experience_max_years are saved correctly.
+
+Next: We'll build the PHP CV compatibility engine with skills (50%), qualification (25%), and experience (25%).
+
+upodate code
+Replace your entire src/pages/company/jobs/AddJob.jsx with this updated code.
+
+I've preserved your existing UI and functionality, and integrated experience_type into the API payload.
+
+
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  ArrowLeft,
+  BriefcaseBusiness,
+  Loader2,
+  Send,
+  GraduationCap,
+} from "lucide-react";
+import { createJob } from "../../../services/jobService";
+
+const initialForm = {
+  title: "",
+  description: "",
+  employment_type: "Full-time",
+  work_mode: "On-site",
+  location: "",
+  salary_min: "",
+  salary_max: "",
+  salary_currency: "NPR",
+  qualification: "",
+  required_skills: "",
+  experience_min_years: "",
+  experience_max_years: "",
+  vacancies: 1,
+  application_deadline: "",
+};
+
+function AddJob() {
+  const navigate = useNavigate();
+
+  const [form, setForm] = useState(initialForm);
+  const [experienceType, setExperienceType] = useState("none");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+
+    setForm((prev) => ({
+      ...prev,
+      [name]: value,
+    }));
+  };
+
+  const handleExperienceTypeChange = (value) => {
+    setExperienceType(value);
+
+    setForm((prev) => ({
+      ...prev,
+      experience_min_years:
+        value === "none" ? "" : value === "fresher" ? "0" : "",
+      experience_max_years:
+        value === "none" || value === "minimum"
+          ? ""
+          : value === "fresher"
+            ? "0"
+            : "",
+    }));
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+
+    setError("");
+    setSuccess("");
+
+    if (
+      form.salary_min !== "" &&
+      form.salary_max !== "" &&
+      Number(form.salary_max) < Number(form.salary_min)
+    ) {
+      setError("Maximum salary cannot be less than minimum salary.");
+      return;
+    }
+
+    if (
+      (experienceType === "range" ||
+        experienceType === "minimum") &&
+      form.experience_min_years === ""
+    ) {
+      setError("Please enter minimum experience.");
+      return;
+    }
+
+    if (
+      experienceType === "range" &&
+      form.experience_max_years === ""
+    ) {
+      setError("Please enter maximum experience.");
+      return;
+    }
+
+    if (
+      experienceType === "range" &&
+      Number(form.experience_max_years) <
+        Number(form.experience_min_years)
+    ) {
+      setError("Maximum experience cannot be less than minimum experience.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const payload = {
+        ...form,
+
+        // Experience requirement
+        experience_type: experienceType,
+
+        salary_min:
+          form.salary_min === ""
+            ? null
+            : Number(form.salary_min),
+
+        salary_max:
+          form.salary_max === ""
+            ? null
+            : Number(form.salary_max),
+
+        experience_min_years:
+          form.experience_min_years === ""
+            ? null
+            : Number(form.experience_min_years),
+
+        experience_max_years:
+          form.experience_max_years === ""
+            ? null
+            : Number(form.experience_max_years),
+
+        vacancies: Number(form.vacancies),
+      };
+
+      const result = await createJob(payload);
+
+      if (!result.success) {
+        throw new Error(result.message || "Unable to publish job.");
+      }
+
+      setSuccess("Job published successfully!");
+
+      setTimeout(() => {
+        navigate("/company");
+      }, 1200);
+
+    } catch (err) {
+      setError(
+        err.response?.data?.message ||
+          err.message ||
+          "Something went wrong. Please try again."
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const inputClass =
+    "w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-800 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100";
+
+  const labelClass =
+    "mb-2 block text-sm font-medium text-gray-700";
+
+  const experienceOptions = [
+    {
+      value: "none",
+      label: "No requirement",
+      detail: "Any experience level",
+    },
+    {
+      value: "fresher",
+      label: "Fresher",
+      detail: "0 years of experience",
+    },
+    {
+      value: "range",
+      label: "Experience range",
+      detail: "Example: 1–3 years",
+    },
+    {
+      value: "minimum",
+      label: "Minimum experience",
+      detail: "Example: 2+ years",
+    },
+  ];
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+
+      {/* Page Header */}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => navigate("/company")}
+          className="rounded-xl border border-gray-200 p-2 text-gray-600 hover:bg-gray-100"
+        >
+          <ArrowLeft size={20} />
+        </button>
+
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">
+            Post a New Job
+          </h1>
+          <p className="mt-1 text-sm text-gray-500">
+            Create a job opportunity for students.
+          </p>
+        </div>
+      </div>
+
+      <form
+        onSubmit={handleSubmit}
+        className="space-y-6 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8"
+      >
+
+        {/* Form Header */}
+        <div className="flex items-center gap-3 border-b border-gray-100 pb-5">
+          <div className="rounded-xl bg-blue-50 p-3 text-blue-600">
+            <BriefcaseBusiness size={24} />
+          </div>
+
+          <div>
+            <h2 className="font-semibold text-gray-900">
+              Job Information
+            </h2>
+            <p className="text-sm text-gray-500">
+              Enter the details of your vacancy.
+            </p>
+          </div>
+        </div>
+
+        {/* Messages */}
+        {error && (
+          <div className="rounded-xl bg-red-50 p-4 text-sm text-red-700">
+            {error}
+          </div>
+        )}
+
+        {success && (
+          <div className="rounded-xl bg-green-50 p-4 text-sm text-green-700">
+            {success}
+          </div>
+        )}
+
+        {/* Job Title */}
+        <div>
+          <label className={labelClass}>Job Title *</label>
+          <input
+            name="title"
+            value={form.title}
+            onChange={handleChange}
+            className={inputClass}
+            placeholder="e.g. React Developer"
+            maxLength={180}
+            required
+          />
+        </div>
+
+        {/* Job Description */}
+        <div>
+          <label className={labelClass}>Job Description *</label>
+          <textarea
+            name="description"
+            value={form.description}
+            onChange={handleChange}
+            className={inputClass}
+            rows={6}
+            placeholder="Describe the role, responsibilities and expectations..."
+            required
+          />
+        </div>
+
+        {/* Employment Details */}
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label className={labelClass}>Employment Type *</label>
+            <select
+              name="employment_type"
+              value={form.employment_type}
+              onChange={handleChange}
+              className={inputClass}
+            >
+              <option>Full-time</option>
+              <option>Part-time</option>
+              <option>Internship</option>
+              <option>Contract</option>
+            </select>
+          </div>
+
+          <div>
+            <label className={labelClass}>Work Mode *</label>
+            <select
+              name="work_mode"
+              value={form.work_mode}
+              onChange={handleChange}
+              className={inputClass}
+            >
+              <option>On-site</option>
+              <option>Remote</option>
+              <option>Hybrid</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Location */}
+        <div>
+          <label className={labelClass}>Job Location</label>
+          <input
+            name="location"
+            value={form.location}
+            onChange={handleChange}
+            className={inputClass}
+            placeholder="e.g. Kathmandu, Nepal"
+          />
+        </div>
+
+        {/* Salary Details */}
+        <div>
+          <h3 className="mb-4 font-semibold text-gray-900">
+            Salary Details
+          </h3>
+
+          <div className="grid gap-5 sm:grid-cols-3">
+            <div>
+              <label className={labelClass}>Minimum Salary</label>
+              <input
+                type="number"
+                name="salary_min"
+                value={form.salary_min}
+                onChange={handleChange}
+                className={inputClass}
+                min="0"
+                step="0.01"
+                placeholder="30000"
+              />
+            </div>
+
+            <div>
+              <label className={labelClass}>Maximum Salary</label>
+              <input
+                type="number"
+                name="salary_max"
+                value={form.salary_max}
+                onChange={handleChange}
+                className={inputClass}
+                min="0"
+                step="0.01"
+                placeholder="50000"
+              />
+            </div>
+
+            <div>
+              <label className={labelClass}>Currency</label>
+              <select
+                name="salary_currency"
+                value={form.salary_currency}
+                onChange={handleChange}
+                className={inputClass}
+              >
+                <option value="NPR">NPR</option>
+                <option value="INR">INR</option>
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Qualification */}
+        <div>
+          <label className={labelClass}>
+            Required Qualification
+          </label>
+          <textarea
+            name="qualification"
+            value={form.qualification}
+            onChange={handleChange}
+            className={inputClass}
+            rows={3}
+            placeholder="e.g. BCA, BIT, or equivalent qualification"
+          />
+        </div>
+
+        {/* Skills */}
+        <div>
+          <label className={labelClass}>Required Skills</label>
+          <textarea
+            name="required_skills"
+            value={form.required_skills}
+            onChange={handleChange}
+            className={inputClass}
+            rows={3}
+            placeholder="e.g. React, JavaScript, PHP, MySQL"
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            Separate each skill using a comma.
+          </p>
+        </div>
+
+        {/* Experience Requirements */}
+        <div className="rounded-2xl border border-gray-200 p-5">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="rounded-xl bg-purple-50 p-3 text-purple-600">
+              <GraduationCap size={22} />
+            </div>
+
+            <div>
+              <h3 className="font-semibold text-gray-900">
+                Experience Requirements
+              </h3>
+              <p className="text-sm text-gray-500">
+                Choose the experience required for this position.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {experienceOptions.map((option) => (
+              <label
+                key={option.value}
+                className={`cursor-pointer rounded-xl border p-4 transition ${
+                  experienceType === option.value
+                    ? "border-blue-500 bg-blue-50"
+                    : "border-gray-200 hover:border-gray-300"
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <input
+                    type="radio"
+                    name="experience_type"
+                    value={option.value}
+                    checked={experienceType === option.value}
+                    onChange={() =>
+                      handleExperienceTypeChange(option.value)
+                    }
+                    className="mt-1 accent-blue-600"
+                  />
+
+                  <div>
+                    <p className="text-sm font-semibold text-gray-800">
+                      {option.label}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {option.detail}
+                    </p>
+                  </div>
+                </div>
+              </label>
+            ))}
+          </div>
+
+          {/* Experience Inputs */}
+          {(experienceType === "range" ||
+            experienceType === "minimum") && (
+            <div className="mt-5 grid gap-5 sm:grid-cols-2">
+              <div>
+                <label className={labelClass}>
+                  Minimum Experience (Years) *
+                </label>
+                <input
+                  type="number"
+                  name="experience_min_years"
+                  value={form.experience_min_years}
+                  onChange={handleChange}
+                  className={inputClass}
+                  min="0"
+                  max="999.9"
+                  step="0.1"
+                  placeholder="e.g. 1"
+                  required
+                />
+              </div>
+
+              {experienceType === "range" && (
+                <div>
+                  <label className={labelClass}>
+                    Maximum Experience (Years) *
+                  </label>
+                  <input
+                    type="number"
+                    name="experience_max_years"
+                    value={form.experience_max_years}
+                    onChange={handleChange}
+                    className={inputClass}
+                    min={form.experience_min_years || "0"}
+                    max="999.9"
+                    step="0.1"
+                    placeholder="e.g. 3"
+                    required
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <p className="mt-4 text-xs text-gray-500">
+            Experience is an optional job requirement. You can change
+            it according to your company's needs.
+          </p>
+        </div>
+
+        {/* Vacancies and Deadline */}
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label className={labelClass}>
+              Number of Vacancies *
+            </label>
+            <input
+              type="number"
+              name="vacancies"
+              value={form.vacancies}
+              onChange={handleChange}
+              className={inputClass}
+              min="1"
+              required
+            />
+          </div>
+
+          <div>
+            <label className={labelClass}>
+              Application Deadline *
+            </label>
+            <input
+              type="date"
+              name="application_deadline"
+              value={form.application_deadline}
+              onChange={handleChange}
+              min={new Date().toLocaleDateString("en-CA")}
+              className={inputClass}
+              required
+            />
+          </div>
+        </div>
+
+        {/* Publishing Notice */}
+        <div className="rounded-xl bg-blue-50 p-4 text-sm text-blue-800">
+          <strong>Automatic Publishing:</strong> Once you submit this
+          form, your job will be published automatically. No college
+          approval is required.
+        </div>
+
+        {/* Actions */}
+        <div className="flex flex-col-reverse gap-3 border-t border-gray-100 pt-5 sm:flex-row sm:justify-end">
+          <button
+            type="button"
+            onClick={() => navigate("/company")}
+            className="rounded-xl border border-gray-200 px-6 py-3 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            Cancel
+          </button>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {loading ? (
+              <>
+                <Loader2 size={18} className="animate-spin" />
+                Publishing...
+              </>
+            ) : (
+              <>
+                <Send size={18} />
+                Publish Job
+              </>
+            )}
+          </button>
+        </div>
+
+      </form>
+    </div>
+  );
+}
+
+export default AddJob;
+
+Now test
+Save the file.
+
+Log in as Company Recruiter.
+
+Create a Junior Web Developer vacancy.
+
+Select Experience range: 1–3 years.
+
+Publish the job.
+
+Then check the database to confirm experience_type, experience_min_years, and experience_max_years are saved correctly.
+
+Next: We'll build the PHP CV compatibility engine with skills (50%), qualification (25%), and experience (25%).
+done
+
+Worked for 21s
+Excellent! Job creation now supports all four experience requirement types.
+
+Now we'll upgrade the existing compatibility system rather than creating a separate one.
+
+Your current system already has:
+
+backend/api/students/job-match.php
+
+backend/helpers/cv-matcher.php
+
+src/pages/student/JobDetails.jsx
+
+Existing CV text extraction through students.cv_extracted_text.
+
+We'll preserve the existing API endpoint and response structure so your student dashboard continues working.
+
+Step 5 — Send the existing PHP compatibility files
+Before replacing the matching logic, I want to preserve your existing CV upload, database queries, and security checks.
+
+Please send these two files:
+
+1. Main compatibility API
+
+backend/api/students/job-match.php
+2. CV matching helper
+
+backend/helpers/cv-matcher.php
+I'll update both complete files to calculate:
+
+Skills compatibility — 50%
+
+Qualification compatibility — 25%
+
+Experience compatibility — 25%
+
+We'll also return detailed matched/missing requirements and an overall percentage.
+
+Then we'll update JobDetails.jsx to display the new compatibility report without breaking the existing application workflow.
+
+this is job match
+<?php
+
+require_once __DIR__ . "/../../helpers/api.php";
+require_once __DIR__ . "/../../helpers/session.php";
+require_once __DIR__ . "/../../helpers/cv-matcher.php";
+
+if ($_SERVER["REQUEST_METHOD"] !== "GET") {
+    response(false, "Method not allowed.", null, 405);
+    }
+
+    if (
+        !isset($_SESSION["user_id"]) ||
+            ($_SESSION["role"] ?? "") !== "student" ||
+                empty($_SESSION["college_id"])
+                ) {
+                    response(false, "Unauthorized access.", null, 401);
+                    }
+
+                    $jobId = filter_input(INPUT_GET, "job_id", FILTER_VALIDATE_INT);
+
+                    if (!$jobId || $jobId <= 0) {
+                        response(false, "A valid job ID is required.", null, 422);
+                        }
+
+                        try {
+                            $db = getDatabase();
+
+                                $studentQuery = $db->prepare("
+                                        SELECT id, cv_extracted_text, cv_original_name
+                                                FROM students
+                                                        WHERE user_id = :user_id
+                                                                  AND college_id = :college_id
+                                                                          LIMIT 1
+                                                                              ");
+
+                                                                                  $studentQuery->execute([
+                                                                                          ":user_id" => (int) $_SESSION["user_id"],
+                                                                                                  ":college_id" => (int) $_SESSION["college_id"]
+                                                                                                      ]);
+
+                                                                                                          $student = $studentQuery->fetch(PDO::FETCH_ASSOC);
+
+                                                                                                              if (!$student) {
+                                                                                                                      response(false, "Student record not found.", null, 404);
+                                                                                                                          }
+
+                                                                                                                              if (empty($student["cv_extracted_text"])) {
+                                                                                                                                      response(false, "Please upload your CV before checking job compatibility.", null, 422);
+                                                                                                                                          }
+
+                                                                                                                                              $jobQuery = $db->prepare("
+                                                                                                                                                      SELECT
+                                                                                                                                                                  j.id,
+                                                                                                                                                                              j.company_id,
+                                                                                                                                                                                          j.title,
+                                                                                                                                                                                                      j.qualification,
+                                                                                                                                                                                                                  j.required_skills
+                                                                                                                                                                                                                          FROM jobs j
+                                                                                                                                                                                                                                  INNER JOIN companies c
+                                                                                                                                                                                                                                              ON c.id = j.company_id
+                                                                                                                                                                                                                                                      INNER JOIN company_colleges cc
+                                                                                                                                                                                                                                                                  ON cc.company_id = j.company_id
+                                                                                                                                                                                                                                                                          WHERE j.id = :job_id
+                                                                                                                                                                                                                                                                                    AND j.status = 'Published'
+                                                                                                                                                                                                                                                                                              AND c.status = 'Active'
+                                                                                                                                                                                                                                                                                                        AND cc.college_id = :college_id
+                                                                                                                                                                                                                                                                                                                LIMIT 1
+                                                                                                                                                                                                                                                                                                                    ");
+
+                                                                                                                                                                                                                                                                                                                        $jobQuery->execute([
+                                                                                                                                                                                                                                                                                                                                ":job_id" => $jobId,
+                                                                                                                                                                                                                                                                                                                                        ":college_id" => (int) $_SESSION["college_id"]
+                                                                                                                                                                                                                                                                                                                                            ]);
+
+                                                                                                                                                                                                                                                                                                                                                $job = $jobQuery->fetch(PDO::FETCH_ASSOC);
+
+                                                                                                                                                                                                                                                                                                                                                    if (!$job) {
+                                                                                                                                                                                                                                                                                                                                                            response(false, "Job not found or not available for your college.", null, 404);
+                                                                                                                                                                         
+…
+Got it! This is your backend/api/students/job-match.php file.
+
+Your existing API already handles the important parts correctly:
+
+Verifies the student session and college.
+
+Checks whether the student has uploaded a CV.
+
+Retrieves only published jobs available to the student's college.
+
+Calls matchCVWithJob() to calculate compatibility.
+
+One change we'll need: the job query currently retrieves only qualification and required_skills. We'll also need to retrieve the experience requirements:
+
+j.experience_type,
+j.experience_min_years,
+j.experience_max_years
+
+Next: Send me backend/helpers/cv-matcher.php
+I can see the job-match API code, but I don't see the CV matcher code yet. Please paste the complete contents of that file.
+
+Then I'll update both complete files to calculate:
+
+Skills compatibility — 50%
+
+Qualification compatibility — 25%
+
+Experience compatibility — 25%
+
+We'll also show Matched, Not matched, and Could not verify clearly, without treating missing CV information as proof that a student doesn't qualify.
+
+<?php
+
+function normalizeCVText($text)
+{
+    $text = strtolower($text);
+    $text = preg_replace('/[^a-z0-9+#.\s-]/', ' ', $text);
+    $text = preg_replace('/\s+/', ' ', $text);
+
+    return trim($text);
+}
+
+function matchCVWithJob($cvText, $job)
+{
+    $normalizedCV = normalizeCVText($cvText);
+
+    // Split required skills by comma, semicolon, or newline.
+    $requiredSkills = preg_split(
+        '/[,;\r\n]+/',
+        $job["required_skills"] ?? "",
+        -1,
+        PREG_SPLIT_NO_EMPTY
+    );
+
+    $matchedSkills = [];
+    $missingSkills = [];
+
+    foreach ($requiredSkills as $skill) {
+        $skill = trim($skill);
+
+        if ($skill === "") {
+            continue;
+        }
+
+        // Normalize skill to lowercase for case-insensitive matching.
+        $normalizedSkill = normalizeCVText($skill);
+
+        if ($normalizedSkill === "") {
+            continue;
+        }
+
+        // Match complete skill phrases, ignoring letter case.
+        $pattern = '/(?<![a-z0-9])'
+            . preg_quote($normalizedSkill, '/')
+            . '(?![a-z0-9])/i';
+
+        if (preg_match($pattern, $normalizedCV)) {
+            $matchedSkills[] = $skill;
+        } else {
+            $missingSkills[] = $skill;
+        }
+    }
+
+    $totalSkills = count($matchedSkills) + count($missingSkills);
+
+    $matchPercentage = $totalSkills > 0
+        ? round((count($matchedSkills) / $totalSkills) * 100)
+        : 0;
+
+    return [
+        "match_percentage" => $matchPercentage,
+        "matched_skills" => $matchedSkills,
+        "missing_skills" => $missingSkills,
+        "total_required_skills" => $totalSkills,
+        "matched_count" => count($matchedSkills),
+        "missing_count" => count($missingSkills)
+    ];
+}
+…
+
+Worked for 43s
+Perfect. Now I have both files. We'll upgrade your existing CV matcher rather than create a new system.
+
+The updated compatibility calculation will work like this:
+
+Category
+
+Weight
+
+Skills
+
+50%
+
+Qualification
+
+25%
+
+Experience
+
+25%
+
+A few important rules:
+
+A job with no experience requirement won't penalize a student.
+
+A fresher requirement will check for explicit fresher/no-experience information.
+
+Missing education or experience information in a CV will show as Could not verify, not automatically as a failure.
+
+The overall percentage will use the categories that can actually be evaluated. This avoids unfairly lowering a score because the CV doesn't contain enough information.
+
+Let's update the backend first.
+
+1. Replace backend/helpers/cv-matcher.php
+Replace the entire file with this version:
+
+
+<?php
+
+function normalizeCVText($text)
+{
+    $text = strtolower((string) $text);
+    $text = preg_replace('/[^a-z0-9+#.\s-]/', ' ', $text);
+    $text = preg_replace('/\s+/', ' ', $text);
+
+    return trim($text);
+}
+
+/**
+ * Match a complete skill phrase, ignoring letter case.
+ */
+function cvContainsPhrase($cvText, $phrase)
+{
+    $normalizedCV = normalizeCVText($cvText);
+    $normalizedPhrase = normalizeCVText($phrase);
+
+    if ($normalizedPhrase === "") {
+        return false;
+    }
+
+    $pattern = '/(?<![a-z0-9])'
+        . preg_quote($normalizedPhrase, '/')
+        . '(?![a-z0-9])/i';
+
+    return preg_match($pattern, $normalizedCV) === 1;
+}
+
+/**
+ * Identify the highest education level explicitly mentioned.
+ */
+function detectCVDegreeLevel($text)
+{
+    $text = strtolower((string) $text);
+
+    $levels = [
+        "phd" => [
+            '/\b(ph\.?d|doctorate|doctoral)\b/i'
+        ],
+        "masters" => [
+            '/\b(master|master\'s|masters|m\.?tech|m\.?e|m\.?sc|m\.?b\.?a|mba)\b/i'
+        ],
+        "bachelors" => [
+            '/\b(bachelor|bachelor\'s|bachelors|b\.?tech|b\.?e|b\.?sc|b\.?ca|b\.?ba|b\.?com|b\.?s)\b/i'
+        ],
+        "diploma" => [
+            '/\b(diploma|polytechnic)\b/i'
+        ],
+        "associate" => [
+            '/\b(associate degree|associate\'s degree)\b/i'
+        ],
+        "high_school" => [
+            '/\b(high school|higher secondary|senior secondary|intermediate|class 12|grade 12|plus two|10\+2)\b/i'
+        ]
+    ];
+
+    foreach ($levels as $level => $patterns) {
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern, $text)) {
+                return $level;
+            }
+        }
+    }
+
+    return null;
+}
+
+function getCVDegreeRank($level)
+{
+    $ranks = [
+        "high_school" => 1,
+        "associate" => 2,
+        "diploma" => 2,
+        "bachelors" => 3,
+        "masters" => 4,
+        "phd" => 5
+    ];
+
+    return $ranks[$level] ?? 0;
+}
+
+/**
+ * Recognized education field names and common abbreviations.
+ */
+function getEducationFields()
+{
+    return [
+        "computer science" => [
+            "computer science",
+            "computer science and engineering",
+            "cse"
+        ],
+        "information technology" => [
+            "information technology",
+            "information tech",
+            "bachelor of information technology",
+            "bit"
+        ],
+        "software engineering" => [
+            "software engineering"
+        ],
+        "computer engineering" => [
+            "computer engineering"
+        ],
+        "electronics" => [
+            "electronics engineering",
+            "electrical and electronics",
+            "electronics and communication"
+        ],
+        "information systems" => [
+            "information systems",
+            "management information systems"
+        ],
+        "business administration" => [
+            "business administration",
+            "business management",
+            "bba",
+            "mba"
+        ],
+        "accounting" => [
+            "accounting",
+            "accountancy"
+        ],
+        "finance" => [
+            "finance",
+            "financial management"
+        ],
+        "civil engineering" => [
+            "civil engineering"
+        ],
+        "mechanical engineering" => [
+            "mechanical engineering"
+        ]
+    ];
+}
+
+/**
+ * Check qualification requirements against the CV.
+ */
+function matchCVQualification($cvText, $job)
+{
+    $requirement = trim((string) ($job["qualification"] ?? ""));
+
+    if (
+        $requirement === "" ||
+        preg_match('/^(none|not required|any|no requirement)$/i', $requirement)
+    ) {
+        return [
+            "status" => "not_required",
+            "score" => 100,
+            "requirement" => $requirement,
+            "detected_degree" => null,
+            "matched_fields" => [],
+            "missing_fields" => [],
+            "message" => "No specific qualification requirement."
+        ];
+    }
+
+    $candidateDegree = detectCVDegreeLevel($cvText);
+    $requiredDegree = detectCVDegreeLevel($requirement);
+
+    $degreeScore = null;
+    $degreeMatched = null;
+
+    if ($requiredDegree !== null) {
+        if ($candidateDegree === null) {
+            return [
+                "status" => "not_verifiable",
+                "score" => null,
+                "requirement" => $requirement,
+                "detected_degree" => null,
+                "matched_fields" => [],
+                "missing_fields" => [],
+                "message" => "Education details could not be identified in the CV."
+            ];
+        }
+
+        $degreeMatched = getCVDegreeRank($candidateDegree)
+            >= getCVDegreeRank($requiredDegree);
+
+        $degreeScore = $degreeMatched ? 60 : 0;
+    }
+
+    $fields = getEducationFields();
+    $requiredFields = [];
+    $matchedFields = [];
+
+    foreach ($fields as $field => $aliases) {
+        foreach ($aliases as $alias) {
+            if (cvContainsPhrase($requirement, $alias)) {
+                $requiredFields[$field] = true;
+                break;
+            }
+        }
+    }
+
+    foreach (array_keys($requiredFields) as $field) {
+        foreach ($fields[$field] as $alias) {
+            if (cvContainsPhrase($cvText, $alias)) {
+                $matchedFields[] = $field;
+                break;
+            }
+        }
+    }
+
+    $missingFields = array_values(
+        array_diff(array_keys($requiredFields), $matchedFields)
+    );
+
+    if (count($requiredFields) > 0) {
+        if ($candidateDegree === null && $requiredDegree === null && count($matchedFields) === 0) {
+            return [
+                "status" => "not_verifiable",
+                "score" => null,
+                "requirement" => $requirement,
+                "detected_degree" => null,
+                "matched_fields" => [],
+                "missing_fields" => array_keys($requiredFields),
+                "message" => "Education details could not be identified in the CV."
+            ];
+        }
+
+        $fieldScore = count($matchedFields) > 0 ? 40 : 0;
+
+        // If no degree level was specified, the field is the only
+        // recognized qualification requirement.
+        if ($requiredDegree === null) {
+            $score = count($matchedFields) > 0 ? 100 : 0;
+        } else {
+            $score = $degreeScore + $fieldScore;
+        }
+
+        $status = $score === 100
+            ? "matched"
+            : ($score > 0 ? "partial" : "not_matched");
+
+        return [
+            "status" => $status,
+            "score" => $score,
+            "requirement" => $requirement,
+            "detected_degree" => $candidateDegree,
+            "matched_fields" => $matchedFields,
+            "missing_fields" => $missingFields,
+            "message" => $status === "matched"
+                ? "The CV appears to meet the qualification requirement."
+                : "The CV does not fully demonstrate the required qualification."
+        ];
+    }
+
+    // When the requirement only specifies a degree level.
+    if ($requiredDegree !== null) {
+        return [
+            "status" => $degreeMatched ? "matched" : "not_matched",
+            "score" => $degreeScore,
+            "requirement" => $requirement,
+            "detected_degree" => $candidateDegree,
+            "matched_fields" => [],
+            "missing_fields" => [],
+            "message" => $degreeMatched
+                ? "The CV appears to meet the required education level."
+                : "The detected education level is below the required level."
+        ];
+    }
+
+    // An unfamiliar qualification phrase cannot be reliably evaluated
+    // automatically.
+    return [
+        "status" => "not_verifiable",
+        "score" => null,
+        "requirement" => $requirement,
+        "detected_degree" => $candidateDegree,
+        "matched_fields" => [],
+        "missing_fields" => [],
+        "message" => "This qualification requirement needs manual verification."
+    ];
+}
+
+/**
+ * Extract explicitly stated years of experience.
+ */
+function detectCVExperienceYears($text)
+{
+    $text = strtolower((string) $text);
+
+    if (
+        preg_match('/\b(fresher|no professional experience|no work experience|without work experience)\b/i', $text)
+    ) {
+        return 0;
+    }
+
+    $patterns = [
+        '/(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\s*(?:of\s*)?(?:professional\s*)?(?:work\s*)?experience/i',
+        '/experience\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)/i'
+    ];
+
+    $foundYears = [];
+
+    foreach ($patterns as $pattern) {
+        if (preg_match_all($pattern, $text, $matches)) {
+            foreach ($matches[1] as $years) {
+                $foundYears[] = (float) $years;
+            }
+        }
+    }
+
+    if (empty($foundYears)) {
+        return null;
+    }
+
+    // Use the highest explicitly stated experience figure.
+    return max($foundYears);
+}
+
+/**
+ * Match the job's experience requirement against the CV.
+ */
+function matchCVExperience($cvText, $job)
+{
+    $type = strtolower(trim((string) ($job["experience_type"] ?? "none")));
+
+    $minimum = (
+        isset($job["experience_min_years"]) &&
+        $job["experience_min_years"] !== ""
+    ) ? (float) $job["experience_min_years"] : null;
+
+    $maximum = (
+        isset($job["experience_max_years"]) &&
+        $job["experience_max_years"] !== ""
+    ) ? (float) $job["experience_max_years"] : null;
+
+    // Support existing jobs that may not have an experience_type value.
+    if ($type === "" || $type === "none") {
+        if ($minimum !== null && $maximum !== null) {
+            $type = "range";
+        } elseif ($minimum !== null) {
+            $type = "minimum";
+        }
+    }
+
+    if ($type === "none") {
+        return [
+            "status" => "not_required",
+            "score" => 100,
+            "experience_type" => "none",
+            "minimum_years" => null,
+            "maximum_years" => null,
+            "candidate_years" => null,
+            "message" => "No experience requirement."
+        ];
+    }
+
+    $candidateYears = detectCVExperienceYears($cvText);
+
+    if ($candidateYears === null) {
+        return [
+            "status" => "not_verifiable",
+            "score" => null,
+            "experience_type" => $type,
+            "minimum_years" => $minimum,
+            "maximum_years" => $maximum,
+            "candidate_years" => null,
+            "message" => "Experience duration could not be identified in the CV."
+        ];
+    }
+
+    $matched = false;
+    $requirementText = "";
+
+    if ($type === "fresher") {
+        $matched = ($candidateYears == 0);
+        $requirementText = "Fresher";
+    } elseif ($type === "range") {
+        if ($minimum !== null && $maximum !== null) {
+            $matched = (
+                $candidateYears >= $minimum &&
+                $candidateYears <= $maximum
+            );
+        }
+
+        $requirementText = $minimum . " to " . $maximum . " years";
+    } elseif ($type === "minimum") {
+        if ($minimum !== null) {
+            $matched = $candidateYears >= $minimum;
+        }
+
+        $requirementText = "Minimum " . $minimum . " years";
+    } else {
+        return [
+            "status" => "not_verifiable",
+            "score" => null,
+            "experience_type" => $type,
+            "minimum_years" => $minimum,
+            "maximum_years" => $maximum,
+            "candidate_years" => $candidateYears,
+            "message" => "The experience requirement could not be interpreted."
+        ];
+    }
+
+    return [
+        "status" => $matched ? "matched" : "not_matched",
+        "score" => $matched ? 100 : 0,
+        "experience_type" => $type,
+        "minimum_years" => $minimum,
+        "maximum_years" => $maximum,
+        "candidate_years" => $candidateYears,
+        "message" => $matched
+            ? "The CV appears to meet the experience requirement."
+            : "The experience stated in the CV does not meet the requirement."
+    ];
+}
+
+/**
+ * Main CV and job compatibility calculation.
+ */
+function matchCVWithJob($cvText, $job)
+{
+    $cvText = (string) $cvText;
+    $normalizedCV = normalizeCVText($cvText);
+
+    // -----------------------------
+    // 1. Skills matching (50%)
+    // -----------------------------
+
+    $requiredSkills = preg_split(
+        '/[,;\r\n]+/',
+        $job["required_skills"] ?? "",
+        -1,
+        PREG_SPLIT_NO_EMPTY
+    );
+
+    $matchedSkills = [];
+    $missingSkills = [];
+
+    foreach ($requiredSkills as $skill) {
+        $skill = trim($skill);
+
+        if ($skill === "") {
+            continue;
+        }
+
+        if (cvContainsPhrase($normalizedCV, $skill)) {
+            $matchedSkills[] = $skill;
+        } else {
+            $missingSkills[] = $skill;
+        }
+    }
+
+    $totalSkills = count($matchedSkills) + count($missingSkills);
+
+    $skillsScore = $totalSkills > 0
+        ? round((count($matchedSkills) / $totalSkills) * 100)
+        : 100;
+
+    $skillsStatus = $totalSkills === 0
+        ? "not_required"
+        : ($skillsScore === 100
+            ? "matched"
+            : ($skillsScore > 0 ? "partial" : "not_matched"));
+
+    $skillsResult = [
+        "status" => $skillsStatus,
+        "score" => $skillsScore,
+        "weight" => 50,
+        "matched_skills" => $matchedSkills,
+        "missing_skills" => $missingSkills,
+        "total_required_skills" => $totalSkills,
+        "matched_count" => count($matchedSkills),
+        "missing_count" => count($missingSkills)
+    ];
+
+    // -----------------------------
+    // 2. Qualification matching (25%)
+    // -----------------------------
+
+    $qualificationResult = matchCVQualification($cvText, $job);
+    $qualificationResult["weight"] = 25;
+
+    // -----------------------------
+    // 3. Experience matching (25%)
+    // -----------------------------
+
+    $experienceResult = matchCVExperience($cvText, $job);
+    $experienceResult["weight"] = 25;
+
+    // -----------------------------
+    // 4. Weighted overall score
+    // -----------------------------
+
+    $categories = [
+        $skillsResult,
+        $qualificationResult,
+        $experienceResult
+    ];
+
+    $weightedScore = 0;
+    $verifiedWeight = 0;
+
+    foreach ($categories as $category) {
+        if (
+            $category["score"] !== null &&
+            $category["status"] !== "not_verifiable"
+        ) {
+            $weightedScore += (
+                $category["score"] * $category["weight"]
+            );
+
+            $verifiedWeight += $category["weight"];
+        }
+    }
+
+    $overallScore = $verifiedWeight > 0
+        ? (int) round($weightedScore / $verifiedWeight)
+        : null;
+
+    return [
+        // Kept for compatibility with the existing frontend.
+        "match_percentage" => $overallScore,
+
+        "match_status" => $overallScore === null
+            ? "not_verifiable"
+            : "calculated",
+
+        "verified_weight_percentage" => $verifiedWeight,
+
+        "skills" => $skillsResult,
+        "qualification" => $qualificationResult,
+        "experience" => $experienceResult,
+
+        // Keep the existing top-level skills fields too.
+        "skills_match_percentage" => $skillsScore,
+        "matched_skills" => $matchedSkills,
+        "missing_skills" => $missingSkills,
+        "total_required_skills" => $totalSkills,
+        "matched_count" => count($matchedSkills),
+        "missing_count" => count($missingSkills)
+    ];
+}
+
+2. Replace backend/api/students/job-match.php
+This keeps your existing authentication, college restrictions, and API response structure. The main addition is retrieving the experience requirement from the job.
+
+
+<?php
+
+require_once __DIR__ . "/../../helpers/api.php";
+require_once __DIR__ . "/../../helpers/session.php";
+require_once __DIR__ . "/../../helpers/cv-matcher.php";
+
+if ($_SERVER["REQUEST_METHOD"] !== "GET") {
+    response(false, "Method not allowed.", null, 405);
+}
+
+if (
+    !isset($_SESSION["user_id"]) ||
+    ($_SESSION["role"] ?? "") !== "student" ||
+    empty($_SESSION["college_id"])
+) {
+    response(false, "Unauthorized access.", null, 401);
+}
+
+$jobId = filter_input(INPUT_GET, "job_id", FILTER_VALIDATE_INT);
+
+if (!$jobId || $jobId <= 0) {
+    response(false, "A valid job ID is required.", null, 422);
+}
+
+try {
+    $db = getDatabase();
+
+    // Get the logged-in student's CV.
+    $studentQuery = $db->prepare("
+        SELECT
+            id,
+            cv_extracted_text,
+            cv_original_name
+        FROM students
+        WHERE user_id = :user_id
+          AND college_id = :college_id
+        LIMIT 1
+    ");
+
+    $studentQuery->execute([
+        ":user_id" => (int) $_SESSION["user_id"],
+        ":college_id" => (int) $_SESSION["college_id"]
+    ]);
+
+    $student = $studentQuery->fetch(PDO::FETCH_ASSOC);
+
+    if (!$student) {
+        response(false, "Student record not found.", null, 404);
+    }
+
+    if (empty($student["cv_extracted_text"])) {
+        response(
+            false,
+            "Please upload your CV before checking job compatibility.",
+            null,
+            422
+        );
+    }
+
+    // Get the job and its compatibility requirements.
+    $jobQuery = $db->prepare("
+        SELECT
+            j.id,
+            j.company_id,
+            j.title,
+            j.qualification,
+            j.required_skills,
+            j.experience_type,
+            j.experience_min_years,
+            j.experience_max_years
+        FROM jobs j
+        INNER JOIN companies c
+            ON c.id = j.company_id
+        INNER JOIN company_colleges cc
+            ON cc.company_id = j.company_id
+        WHERE j.id = :job_id
+          AND j.status = 'Published'
+          AND c.status = 'Active'
+          AND cc.college_id = :college_id
+        LIMIT 1
+    ");
+
+    $jobQuery->execute([
+        ":job_id" => $jobId,
+        ":college_id" => (int) $_SESSION["college_id"]
+    ]);
+
+    $job = $jobQuery->fetch(PDO::FETCH_ASSOC);
+
+    if (!$job) {
+        response(
+            false,
+            "Job not found or not available for your college.",
+            null,
+            404
+        );
+    }
+
+    // Calculate skills, qualification and experience compatibility.
+    $matchResult = matchCVWithJob(
+        $student["cv_extracted_text"],
+        $job
+    );
+
+    response(true, "CV compatibility checked successfully.", [
+        "job_id" => (int) $job["id"],
+        "job_title" => $job["title"],
+        "cv_name" => $student["cv_original_name"],
+        "match" => $matchResult
+    ]);
+
+} catch (Throwable $e) {
+    error_log("Job CV matching error: " . $e->getMessage());
+
+    response(
+        false,
+        "Unable to check CV compatibility.",
+        null,
+        500
+    );
+}
+
+3. Save and test
+Save both PHP files.
+
+Open your student dashboard.
+
+Open a published job.
+
+Click Check CV Compatibility again.
+
+The API should now return a structure similar to this:
+
+{
+  "match_percentage": 72,
+  "match_status": "calculated",
+  "verified_weight_percentage": 100,
+  "skills": {
+    "status": "partial",
+    "score": 67,
+    "weight": 50
+  },
+  "qualification": {
+    "status": "matched",
+    "score": 100,
+    "weight": 25
+  },
+  "experience": {
+    "status": "partial",
+    "score": 0,
+    "weight": 25
+  }
+}
+
+This is an illustrative response, not a result from your actual CV.
+
+Important: Qualification and experience detection currently uses text-based rules, not an AI assessment. It should be treated as a compatibility estimate, not a final hiring decision.
+
+Once you confirm the API works, we'll update the student-facing JobDetails.jsx page to display all three scores, their details, and the overall compatibility in a proper dashboard layout.
+
+
